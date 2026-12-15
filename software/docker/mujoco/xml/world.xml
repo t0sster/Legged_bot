@@ -1,9 +1,9 @@
 <mujoco model="tinker">
   <include file="scene.xml" />
-  <include file="dependencies.xml" />
+  <include file="dependencies_new.xml" />
 
   <worldbody>
-    <include file="tinker.xml" />
+    <include file="tinker_new.xml" />
   </worldbody>
 
   <actuator>

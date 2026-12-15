@@ -1,0 +1,7 @@
+*
+!mujoco/tinker_msgs
+!imu_check/imu_plot.py
+**/__pycache__
+**/build
+**/install
+**/log

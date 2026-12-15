@@ -35,14 +35,28 @@ class MujocoSim(Node):
         # joint to target - bias.
         self.encoder_bias = np.array([0.0034, -0.0900, 0.0194, -0.0050, 0.0089,
                                       0.0034, -0.0900, 0.0194, -0.0050, 0.0089])
-        # TinkerRobotCfg.motor_command_delay_s 0.03595 / physics dt 0.002 -> 18 steps.
-        self.delay_steps = 18
+        # Command delay (target -> motor): the nominal _DELAY_NOMINAL_MS of the
+        # tinker_upd_kp_kd and tinker_imitation tasks, 18 ms -> 9 physics steps.
+        self.declare_parameter('motor_delay_ms', 18.0)
+        delay_ms = float(self.get_parameter('motor_delay_ms').value)
+        self.delay_steps = int(round(delay_ms / 2.0))  # physics dt 2 ms
         self._ctrl_buffer = deque(maxlen=self.delay_steps + 1)
+
+        # Firmware filters of the robot (biped_hardware): EMA with alpha 0.3 on every
+        # 100 Hz sample of the gyro, the attitude and the motor velocities. The actor
+        # of both tasks is trained on these filtered signals; without them the
+        # imitation policy shakes. 1.0 turns the filter off.
+        self.declare_parameter('firmware_alpha', 0.3)
+        self.firmware_alpha = float(self.get_parameter('firmware_alpha').value)
+        self.firmware_every = 5  # physics steps per 100 Hz sample
+        self._fw_step = 0
+        self._fw_state = None
 
         self.IS_ACTIONS = False
 
         self.model = mujoco.MjModel.from_xml_path(xml_path)
         # self._apply_training_solver_settings(self.model)
+        self._apply_motor_params(self.model)
         self.data = mujoco.MjData(self.model)
 
         # Base COM shift [x forward, y left, z up] in m, base_link frame. Training
@@ -54,6 +68,8 @@ class MujocoSim(Node):
         self.model.body_ipos[self.model.body('torso').id] += com_offset * [-1.0, -1.0, 1.0]
         mujoco.mj_setConst(self.model, self.data)
         self.get_logger().info(f'Base COM offset (base_link frame): {com_offset.tolist()} m')
+        self.get_logger().info(f'Motor delay {self.delay_steps * 2} ms, '
+                               f'firmware filter alpha {self.firmware_alpha}')
 
         self.cmd_subscriber = self.create_subscription(
             LowCmd,
@@ -71,6 +87,42 @@ class MujocoSim(Node):
         # В инференесе не создаётся листенер, он автоматически подписывается на симуляционное время
         self.clock_publisher = self.create_publisher(Clock, '/clock', 10)
 
+
+    # TinkerMotorCfg (mj_biped/assets/zoo/robots/tinker/mjlab_cfg.py): armature,
+    # viscous damping, frictionloss. mjlab writes them into the joints at start-up
+    # (the training MJCF has zeros there); tinker_new.xml has none either, and
+    # without them the joints are far too light and the imitation policy shakes.
+    _MOTOR_PARAMS = {
+        'yaw':   (0.0001,  0.00015, 0.06376),
+        'roll':  (0.02428, 0.00055, 0.20956),
+        'pitch': (0.01508, 0.20577, 0.20281),
+        'knee':  (0.00716, 0.12399, 0.108),
+        'ankle': (0.0001,  0.02544, 0.05319),
+    }
+
+    def _apply_motor_params(self, model):
+        for side in ('l', 'r'):
+            for joint, (armature, damping, friction) in self._MOTOR_PARAMS.items():
+                dof = model.joint(f'joint_{side}_{joint}').dofadr[0]
+                model.dof_armature[dof] = armature
+                model.dof_damping[dof] = damping
+                model.dof_frictionloss[dof] = friction
+
+    def _firmware_filter(self, gyro, quat, velocities):
+        """EMA of the robot firmware, updated at 100 Hz and held in between."""
+        if self._fw_state is None:
+            self._fw_state = [gyro.copy(), quat.copy(), velocities.copy()]
+        elif self._fw_step % self.firmware_every == 0:
+            a = self.firmware_alpha
+            g, q, v = self._fw_state
+            if np.dot(q, quat) < 0.0:  # same hemisphere before averaging
+                quat = -quat
+            g += a * (gyro - g)
+            q += a * (quat - q)
+            q /= np.linalg.norm(q)
+            v += a * (velocities - v)
+        self._fw_step += 1
+        return (state.copy() for state in self._fw_state)
 
     def cmd_callback(self, msg: LowCmd):
         cmd = [msg.motor_cmd[i].position for i in range(10)]
@@ -112,6 +164,8 @@ class MujocoSim(Node):
         self.ctrl = self.init_ctrl.copy()
         self.actions = self.init_ctrl.copy()
         self._ctrl_buffer.clear()
+        self._fw_state = None
+        self._fw_step = 0
         self.IS_ACTIONS = False
         mujoco.mj_forward(self.model, self.data)
 
@@ -141,17 +195,18 @@ class MujocoSim(Node):
             mujoco.mj_step(self.model, self.data)
             self._last_time = self.data.time
 
-            # Observations
-            self.imu_quat = self.data.sensor('orientation').data.copy()  # [w, x, y, z]
+            # Observations, filtered like the robot firmware does.
+            self.ang_vel, self.imu_quat, self.velocities = self._firmware_filter(
+                self.data.sensor('angular-velocity').data.copy(),
+                self.data.sensor('orientation').data.copy(),  # [w, x, y, z]
+                self.data.qvel[6:16].copy())
             w, x, y, z = self.imu_quat
-            self.ang_vel = self.data.sensor('angular-velocity').data.copy()
             self.accel   = self.data.sensor('linear-acceleration').data.copy()
 
             # scipy wants the quaternion as [x, y, z, w], the IMU sensor gives [w, x, y, z].
             self.rpy = R.from_quat([x, y, z, w]).as_euler('xyz', degrees=False).astype(np.float32)
        
             self.positions = self.data.qpos[7:17] + self.encoder_bias
-            self.velocities = self.data.qvel[6:16]
             
             self.publish_state()
             self.publish_clock()

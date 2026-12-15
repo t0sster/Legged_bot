@@ -31,3 +31,21 @@ docker run -it --network host --ipc host \
   bash -c "source /opt/ros/jazzy/setup.bash && source /workspace/tinker_msgs/install/setup.bash && \
     python3 /workspace/sim_mujoco.py --ros-args -p base_com_offset:='[0.05, 0.0, 0.0]'"
 ```
+
+## Соответствие обучению
+
+Симулятор повторяет то, на чём обучались политики (`tinker_upd_kp_kd`, `tinker_imitation`):
+
+- **Параметры моторов** (armature, вязкое трение, frictionloss) из `TinkerMotorCfg`
+  записываются в суставы при запуске, как это делает mjlab. В `tinker_new.xml` их нет,
+  а без них суставы слишком лёгкие, и имитационная политика сильно дёргается.
+- **Задержка команды** 18 мс (номинал обучения), параметр `motor_delay_ms`.
+- **Фильтр прошивки робота**: EMA с α = 0.3 на частоте 100 Гц для гироскопа, ориентации
+  и скоростей моторов, параметр `firmware_alpha` (`1.0` выключает фильтр). Политики
+  обучены на отфильтрованных сигналах.
+
+```bash
+docker run ... sim2sim:mujoco \
+  bash -c "source /opt/ros/jazzy/setup.bash && source /workspace/tinker_msgs/install/setup.bash && \
+    python3 /workspace/sim_mujoco.py --ros-args -p motor_delay_ms:=36.0 -p firmware_alpha:=1.0"
+```
