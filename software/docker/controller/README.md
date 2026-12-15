@@ -1,132 +1,218 @@
-# Inference RL Controller
+# Контроллер ходьбы (инференс политики)
 
-## About
+ROS 2 нода: читает состояние робота, собирает наблюдение, запускает политику ходьбы
+(RL или имитационную) с частотой 50 Гц и публикует целевые углы в `/low_level_cmd`.
 
+## Сборка и запуск
 
-## Installation and launch
-
-- `xhost +local:docker`
-
-**Build container** from **/software/docker/controller/** path:
+Из `software/docker/controller/`:
 ```bash
+xhost +local:docker
 docker build -t gait_controller:jazzy .
-```
-
-then **run it**, choosing the mode with `--sim` (MuJoCo sim2sim) or `--real` (robot).
-Arguments after the image name go to the controller, so switching modes or changing the
-velocity does not need a rebuild:
-```bash
 docker run -it --net host --ipc host --gpus all \
-  -e DISPLAY=$DISPLAY \
-  -v /tmp/.X11-unix:/tmp/.X11-unix \
+  -e DISPLAY=$DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix \
   -v $(pwd)/logs:/workspace/logs \
-  gait_controller:jazzy --sim
+  -v /dev/input:/dev/input --device-cgroup-rule='c 13:* rmw' -v /run/udev:/run/udev:ro \
+  gait_controller:jazzy --sim --rl --joy
 ```
+Строка с `/dev/input` пробрасывает геймпад и клавиатуру в контейнер, в том числе после
+переподключения. С `--vel` её можно убрать.
+Всё, что идёт после имени образа, передаётся контроллеру, поэтому пересобирать образ
+не нужно. Чтобы открыть shell в образе: `docker run -it --entrypoint bash gait_controller:jazzy`.
 
-| Flag | State topic | `use_sim_time` |
+## Флаги
+
+| Флаг | Назначение |
+|---|---|
+| `--sim` / `--real` | **обязателен один.** `--sim`: MuJoCo (`/low_level_state`, время из `/clock`). `--real`: робот (`/low_level_state_real`, системное время) |
+| `--rl` / `--imitation` | **обязателен один.** Политика, см. ниже |
+| `--policy FILE` | другой ONNX-файл для выбранной политики, путь относительно `models/` |
+| `--joy` / `--key` / `--vel VX VY WZ` | **обязателен один.** Источник команды: геймпад, клавиатура или постоянная скорость (м/с, м/с, рад/с; x вперёд, y влево). Диапазоны обучения — в таблице политик ниже |
+| `--deadzone D` | `--joy`: насколько отклонить стик (0…1), чтобы пошла команда. По умолчанию 0.5 |
+| `--no-joy-node` | `--joy`: не запускать `joy_node` в контейнере, `/joy` публикуется где-то ещё |
+| `--gait-period SEC` | другой период походки для выбранной политики, например `--imitation --gait-period 0.704` для политики, обученной на клипах до 2026-12-14 |
+| `--motion-policy NAME=FILE` | другой ONNX-файл для движения, путь относительно `models/`, например `twist=beyond/twist/policy_model_1500.onnx`. Флаг можно повторять |
+| `--height M` | начальная целевая высота базы над землёй, м (0.244…0.323, по умолчанию 0.27). Только для imitation-политик со входом высоты |
+| `--no-cmd` | политика работает и всё логируется, но `LowCmd` не публикуется |
+
+## Политики
+
+| | `--rl` | `--imitation` |
 |---|---|---|
-| `--sim` | `/low_level_state` (`sim_mujoco.py`) | `True` (`/clock` from the sim) |
-| `--real` | `/low_level_state_real` (`hardware_node`) | `False` |
+| Модель | `models/locomotion_rl/policy.onnx` | `models/imitation/policy_imitation.onnx` |
+| Обучение (biped-mjrl) | `tasks/tinker_upd_kp_kd` | `tasks/tinker_imitation`, повторяет референсную походку |
+| Период походки | 0.7 с | 0.4338 с (период референсных клипов) |
+| Диапазоны обучения vx / vy / wz | ±0.15 / ±0.1 / ±0.25 | −0.273…0.364 / ±0.182 / ±0.455 (сетка референсных клипов) |
+| Вход | 185 | 186 с высотой базы (обучение с 2026-12-15), 185 у прежних |
 
-One of them is required.
+Остальное у обеих политик одинаковое: история 5 кадров, фильтр действий
+β = 0.6, масштаб действия 0.8, kp/kd 15/0.65, мёртвые зоны и плавный старт команды из
+покоя. Неверный период не ломает запуск, но фаза походки уплывает от той, на которой
+училась политика, поэтому флаг должен соответствовать модели.
 
-## Velocity command
+Период и диапазоны `--imitation` относятся к клипам от 2026-12-14
+(`motions/tinker_motions.npz` в biped-mjrl). Политики, обученные на прежних клипах
+(период 0.704 с, vx −0.17…0.227), без флага работать не будут. Их запускают с
+`--gait-period 0.704`; команду геймпада и клавиатуры тогда лучше заменить на `--vel` в
+пределах старых диапазонов. Значения заданы в `GaitController._POLICIES`; после пересборки
+библиотеки движений их берут из `reference_period()` и `reference_command_ranges()`
+в `tinker_imitation/mdp/motion.py`.
 
-`--vel VX VY WZ` — forward and lateral velocity in m/s, yaw rate in rad/s (body frame:
-x forward, y left, z up). Default `0.1 0 0`. Training ranges: vx ±0.15, vy ±0.1, wz ±0.25.
-Below 0.02 m/s and 0.05 rad/s the command is treated as zero and the robot stands still.
-```bash
-docker run -it --net host --ipc host --gpus all \
-  -e DISPLAY=$DISPLAY \
-  -v /tmp/.X11-unix:/tmp/.X11-unix \
-  -v $(pwd)/logs:/workspace/logs \
-  gait_controller:jazzy --real --vel 0.1 0.0 0.2
-```
+## Высота базы
 
-## Policy without sending commands (`--no-cmd`)
+Imitation-политики, обученные с командой высоты, имеют 186 входов. Контроллер
+определяет это по размеру входа ONNX и ставит высоту (м над землёй) сразу после
+команды скорости. С моделями на 185 входов всё работает как раньше: кнопки высоты
+только пишут в лог, что политика высоту не принимает.
 
-Works with both `--sim` and `--real`. The policy runs on the incoming state and everything
-is logged as usual, but `LowCmd` is never published, so the robot (or the simulator) only
-does what other nodes tell it (e.g. the pose held by `init_pose_node`). `commands.csv` and
-the `commanded` curve in `joint_tracking.png` show what the policy would have sent.
-The log directory gets a `_nocmd` mark (`sim_nocmd_`, `real_nocmd_`, `real_and_sim_nocmd_`,
-see [Run logs](#run-logs)).
-```bash
-docker run -it --net host --ipc host --gpus all \
-  -e DISPLAY=$DISPLAY \
-  -v /tmp/.X11-unix:/tmp/.X11-unix \
-  -v $(pwd)/logs:/workspace/logs \
-  gait_controller:jazzy --real --no-cmd
-```
+- Диапазон 0.244…0.323 м: высоты референсных клипов. Номинал 0.27 м, такая высота
+  у прежней походки и у стойки по умолчанию.
+- Кнопки меняют целевую высоту на 1 см за нажатие, X / Insert возвращают 0.27.
+  Каждое изменение пишется в лог.
+- Высота, которую видит политика, идёт к цели со скоростью 0.1 м/с (весь диапазон за
+  0.8 с), как в обучении. При запуске она начинается с 0.27 м.
+- Перед движением (twist, legs_play) робот возвращается к 0.27 м и только потом
+  запускает клип; после движения высота снова поднимается от 0.27 к выбранной.
+
+Значения заданы в `GaitController` (`_NOMINAL_HEIGHT`, `_HEIGHT_RANGE`,
+`_HEIGHT_RATE`, `_HEIGHT_STEP`) и берутся из biped-mjrl
+`tasks/tinker_imitation/env_factory.py` и `reference_height_range()`.
+
+## Движения (твист, legs_play)
+
+С `--joy` и `--key` по команде робот выполняет одно из движений:
+
+| Движение | Клавиатура | Геймпад | Модель | Длина |
+|---|---|---|---|---|
+| `twist` | Ctrl + PgUp | LT + A | `models/beyond/twist/policy_model_999.onnx` | 317 кадров, 6.34 с |
+| `legs_play` | Ctrl + PgDn | LT + Y | `models/beyond/legs_play/policy_model_999.onnx` | 57 кадров, 1.14 с |
+
+1. Политика ходьбы получает нулевую команду, и робот 0.5 с стоит (и дольше, пока
+   высота базы не вернётся к 0.27 м).
+2. Политика движения проигрывает клип один раз. Команды скорости и новые запросы
+   движений в это время игнорируются.
+3. Управление возвращается политике ходьбы (`--rl` или `--imitation`). Она стартует
+   заново из покоя, как при запуске контроллера.
+
+Политики обучены в biped-mjrl `tasks/tinker_beyond` (BeyondMimic), по одной на клип.
+Референс движения зашит в ONNX, длину клипа контроллер определяет сам при загрузке.
+Поэтому другой чекпоинт можно подставить через `--motion-policy`. Новое движение
+добавляется строкой в `GaitController._MOTIONS` и привязкой к клавише и кнопке в
+`keyboard.py` и `gamepad.py`.
+
+Вход политики (206): углы и скорости суставов референса, ориентация референсного
+корпуса относительно корпуса робота и история из 5 кадров (гироскоп, гравитация,
+суставы, скорости, действия). Масштаб действия 0.3. Фильтр целей β = 0.6 общий с
+политикой ходьбы. В начале движения курс референса поворачивается под текущий курс
+робота.
+
+## Управление
+
+С геймпадом и с клавиатурой команды дискретные: по каждой оси либо 0, либо край диапазона
+обучения выбранной политики (`--rl` или `--imitation`, вперёд и назад могут
+различаться). Оси независимы: можно идти по диагонали и поворачивать одновременно. Каждое
+изменение команды пишется в лог.
+
+### Геймпад, `--joy` (Betop BTP-BD2E)
+
+Геймпад читает стандартный ROS-пакет `joy`
+(`joy_node`, топик `/joy`), контроллер запускает его сам. Переключатель на геймпаде
+должен стоять в режиме X-input: тогда система видит его как Xbox 360 pad.
+
+| Стик | Команда `--rl` | Команда `--imitation` |
+|---|---|---|
+| левый вверх / вниз | vx = +0.15 / −0.15 | vx = +0.364 / −0.273 |
+| левый влево / вправо | vy = +0.1 / −0.1 | vy = +0.182 / −0.182 |
+| правый влево / вправо | wz = +0.25 / −0.25 | wz = +0.455 / −0.455 |
+| отпущен | 0, робот стоит | 0, робот стоит |
+| зажать LT и нажать A | `twist` | `twist` |
+| зажать LT и нажать Y | `legs_play` | `legs_play` |
+| крестовина вверх / вниз | — | высота базы +1 / −1 см за нажатие |
+| X | — | высота базы 0.27 м |
+
+Влево на правом стике — поворот против часовой.
+
+Команда включается, когда стик отклонён больше чем на `--deadzone` (по умолчанию
+половина хода), и выключается, когда отклонение падает ниже `--deadzone − 0.1`, поэтому
+на пороге она не дребезжит. Если `/joy` молчит дольше 0.5 с (геймпад отключился),
+команда сбрасывается в ноль.
+
+### Клавиатура, `--key`
+
+| Клавиша (держать) | Команда `--rl` | Команда `--imitation` |
+|---|---|---|
+| ↑ / ↓ | vx = +0.15 / −0.15 | vx = +0.364 / −0.273 |
+| ← / → | vy = +0.1 / −0.1 | vy = +0.182 / −0.182 |
+| PgUp / PgDn | wz = +0.25 / −0.25 | wz = +0.455 / −0.455 |
+| ничего не нажато | 0, робот стоит | 0, робот стоит |
+| Ctrl + PgUp | `twist` | `twist` |
+| Ctrl + PgDn | `legs_play` | `legs_play` |
+| Home / End (нажать) | — | высота базы +1 / −1 см за нажатие |
+| Insert | — | высота базы 0.27 м |
+
+PgUp — поворот влево, против часовой. Пока зажат Ctrl, PgUp и PgDn не поворачивают.
+
+Команда действует, пока клавиша зажата. Противоположные клавиши (↑ и ↓) гасят друг
+друга. Клавиатура читается напрямую из `/dev/input` (evdev), поэтому работает и на
+Wayland, и в Docker, и видит одновременно зажатые клавиши.
+
+**Осторожно:** контроллер видит нажатия во **всех** окнах, а не только в своём
+терминале. Например, стрелки и PgUp/PgDn при листании текста в другом окне тоже дойдут до робота.
+Учитываются все клавиатуры, в том числе виртуальные (например, RustDesk). В терминале
+контроллера нажатия не отображаются.
+
+### Команда и фаза походки
+
+Команда и активность походки плавно растут от 0 за 0.2 с. Фаза `gait_phase` равна
+`activity · (sin, cos)` с периодом политики. Ниже 0.02 м/с и 0.05 рад/с команда обнуляется,
+и робот стоит.
 
 ## kp / kd
 
-Gains sent in `LowCmd` are ROS parameters `kp` and `kd` (default 15.0 / 0.65; the
-policy was trained with 40.0 / 1.0). To set them at launch, add ROS arguments after the
-controller flags. Values must be floats (`15.0`, not `15`):
+Коэффициенты в `LowCmd` задаются ROS-параметрами `kp` и `kd` (по умолчанию 15.0 / 0.65,
+как при обучении `tinker_upd_kp_kd`). Значения нужно писать как float:
 ```bash
-docker run -it --net host --ipc host --gpus all \
-  -e DISPLAY=$DISPLAY \
-  -v /tmp/.X11-unix:/tmp/.X11-unix \
-  -v $(pwd)/logs:/workspace/logs \
-  gait_controller:jazzy --real --vel 0.1 0.0 0.0 --ros-args -p kp:=40.0 -p kd:=1.0
+docker run ... gait_controller:jazzy --real --rl --joy --ros-args -p kp:=15.0 -p kd:=0.65
 ```
-
-They can also be changed while the controller is running (applied on the next step),
-from the host with ROS 2 Jazzy installed:
+Параметры читаются на каждом шаге, поэтому их можно менять на ходу:
 ```bash
 export ROS_DOMAIN_ID=5
 ros2 param set /gait_controller kp 15.0
-ros2 param set /gait_controller kd 1.0
 ```
-or from inside the running container:
+Если ROS 2 на хосте нет, ту же команду можно выполнить через
+`docker exec -it <container> bash -c "source /opt/ros/jazzy/setup.bash && ros2 param set ..."`.
+
+## Логи
+
+Каждый запуск пишет данные в `logs/<префикс>_<время>/`. Чтобы они оказались на хосте,
+нужен монтаж `-v $(pwd)/logs:/workspace/logs`. Логи принадлежат владельцу папки `logs`
+на хосте, поэтому их можно удалять без sudo. Создай её заранее (`mkdir -p logs`), иначе
+Docker создаст её от root.
+
+- Префикс: `sim_` (`--sim`), `real_` (`--real`), `real_and_sim_` (`--real`, когда контейнер
+  `sim2sim:mujoco` уже запущен). С `--no-cmd` к префиксу добавляется `_nocmd`.
+- CSV: `commands.csv` (отправленные цели, а с `--no-cmd` те, что политика отправила бы),
+  `motor_positions.csv`, `motor_velocities.csv`, `motor_torques.csv`,
+  `motor_temperatures.csv` (°C: `temp_mosfet_*` и `temp_rotor_*`), `imu.csv`.
+- Графики: `joint_tracking.png`, `motor_velocities.png`, `motor_torques.png`,
+  `motor_temperatures.png` (только для робота, симулятор шлёт нули),
+  `imu_orientation.png`, `imu_rates.png`.
+
+Запись начинается, когда каждый источник прислал первое состояние. Графики строятся при
+нормальном завершении (Ctrl+C). Если контейнер убит и остались только CSV, графики можно
+построить отдельно, как и крупные графики моментов по каждому мотору
+(`<прогон>/motor_torques/<сустав>.png`). Пересобирать образ не нужно:
+
 ```bash
-docker exec -it <container> bash -c "source /opt/ros/jazzy/setup.bash && ros2 param set /gait_controller kp 15.0"
+docker run --rm --entrypoint python3 \
+  -v $(pwd)/src:/workspace/src:ro -v $(pwd)/logs:/workspace/logs -w /workspace \
+  gait_controller:jazzy src/data_logger.py logs/<прогон> [ещё прогоны]
+# моменты по моторам: src/plot_motor_torques.py вместо src/data_logger.py
 ```
 
-## Run logs
-
-Each run writes CSV files and debug plots to `logs/<prefix>_<timestamp>/`. The
-`-v $(pwd)/logs:/workspace/logs` mount above is what makes these land on the host
-machine instead of being lost inside the container.
-
-| Prefix | When |
-|---|---|
-| `sim_` | `--sim` |
-| `real_` | `--real`, simulator not running |
-| `real_and_sim_` | `--real` while the `sim2sim:mujoco` container is running |
-| `sim_nocmd_`, `real_nocmd_`, `real_and_sim_nocmd_` | the same with `--no-cmd` |
-
-Example: `logs/real_and_sim_nocmd_20261026_171500/`.
-
-Files: `commands.csv` (targets sent in `LowCmd`; with `--no-cmd` — targets the policy
-would have sent), `motor_positions.csv`,
-`motor_velocities.csv`, `motor_torques.csv`, `imu.csv`; plots `joint_tracking.png`,
-`motor_velocities.png`, `motor_torques.png`, `imu_orientation.png`, `imu_rates.png`.
-
-Logging starts only after every logged source has sent its first state, so a run
-never begins with empty rows; the controller itself runs from the first robot state.
-
-### Real robot mirrored in the simulator (`real_and_sim_`)
-
-Both `hardware_node` and `sim_mujoco.py` subscribe to `/low_level_cmd`, so with `--real`
-the simulator executes the same commands as the robot. The policy still runs only on the
-robot's state (`/low_level_state_real`); the simulator's state (`/low_level_state`) is
-logged next to it at the same controller steps:
-
-1. start the `sim2sim:mujoco` container;
-2. start the controller with `--real`.
-
-With `--real --no-cmd` neither the robot nor the simulator gets commands from the policy,
-so the comparison shows how both behave under the other nodes' commands (or none).
-
-The simulator is detected on the first control step, so it must already be running.
-Its data goes to the same files with a `sim_` prefix (`sim_motor_positions.csv`, ...),
-and every plot overlays real (solid) and sim (dashed).
-
-The simulator is open loop here: it gets commands computed from the robot's state, not
-its own, so any difference between them grows and the simulated robot drifts away or falls.
-Joint-level curves (how the motors track the same targets) stay comparable; IMU curves only
-until the two diverge.
-
-To get a shell in the image instead of the controller: `docker run -it --entrypoint bash gait_controller:jazzy`.
+**Робот вместе с симулятором (`real_and_sim_`).** Симулятор тоже подписан на
+`/low_level_cmd`, поэтому при `--real` он выполняет те же команды, что и робот. Политика
+работает только по состоянию робота, а состояние симулятора пишется рядом (файлы
+`sim_*.csv`, на графиках пунктиром). Симулятор при этом работает без обратной связи и со
+временем расходится с роботом, так что сравнивать имеет смысл кривые суставов, а IMU
+только до момента расхождения. Симулятор нужно запустить раньше контроллера.

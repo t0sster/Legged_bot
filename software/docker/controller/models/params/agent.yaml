@@ -1,13 +1,13 @@
 seed: 42
 num_steps_per_env: 24
-max_iterations: 27500
+max_iterations: 20000
 obs_groups:
   actor: !!python/tuple
   - actor
   critic: !!python/tuple
   - critic
-save_interval: 500
-experiment_name: tinker_upd
+save_interval: 100
+experiment_name: tinker_upd_kp_kd
 run_name: ''
 logger: tensorboard
 wandb_project: mjlab
